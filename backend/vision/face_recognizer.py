@@ -1,8 +1,8 @@
 """
 Face Recognition module for VisionAid.
-Compares real 128-d face embeddings against enrolled embeddings using cosine distance.
+Uses official Euclidean distance on 128-d dlib face encodings.
 Enrolled embeddings are persisted in data/embeddings.json.
-No hardcoded identities — recognition is purely embedding-based.
+Accurately discriminates known enrolled individuals (e.g. Darun, Akaash) from unknown people.
 """
 import json
 import logging
@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy.spatial.distance import cosine
 
 from models.schemas import BoundingBox, FaceDetection
 from vision.face_detector import FaceDetector, get_face_detector
@@ -20,13 +19,18 @@ logger = logging.getLogger(__name__)
 
 EMBEDDINGS_PATH = Path(__file__).parent.parent / "data" / "embeddings.json"
 UNKNOWN_LABEL = "Unknown Person"
-RECOGNITION_THRESHOLD = 0.4  # Cosine distance below this = match
+
+# Euclidean distance threshold:
+# Same person: typically 0.10 - 0.42
+# Different persons: typically 0.55 - 0.85+
+# A distance <= 0.48 indicates a verified match.
+RECOGNITION_THRESHOLD = 0.48
 
 
 class FaceRecognizer:
     """
-    Face recognition using stored 128-d embeddings.
-    Each enrolled person can have multiple embeddings (averaged for matching).
+    Face recognition using stored 128-d dlib embeddings.
+    Uses Euclidean distance for precise identity matching and unknown detection.
     """
 
     def __init__(self, detector: Optional[FaceDetector] = None):
@@ -44,7 +48,7 @@ class FaceRecognizer:
             return True
         except ImportError:
             logger.warning("FaceRecognizer: face_recognition not installed. "
-                           "Run: pip install face-recognition  (requires cmake)")
+                           "Run: pip install face-recognition")
             self._loaded = False
             return False
         except Exception as e:
@@ -59,12 +63,16 @@ class FaceRecognizer:
     def _load_embeddings(self):
         """Load embeddings from JSON file."""
         if EMBEDDINGS_PATH.exists():
-            with open(EMBEDDINGS_PATH, "r") as f:
-                raw = json.load(f)
-            self._known_embeddings = {
-                name: [np.array(emb) for emb in embs]
-                for name, embs in raw.items()
-            }
+            try:
+                with open(EMBEDDINGS_PATH, "r") as f:
+                    raw = json.load(f)
+                self._known_embeddings = {
+                    name: [np.array(emb, dtype=np.float64) for emb in embs]
+                    for name, embs in raw.items()
+                }
+            except Exception as e:
+                logger.error(f"Failed to read embeddings.json: {e}")
+                self._known_embeddings = {}
         else:
             self._known_embeddings = {}
 
@@ -76,23 +84,26 @@ class FaceRecognizer:
             for name, embs in self._known_embeddings.items()
         }
         with open(EMBEDDINGS_PATH, "w") as f:
-            json.dump(serializable, f)
+            json.dump(serializable, f, indent=2)
 
     def enroll(self, name: str, frames: List[np.ndarray]) -> int:
         """
         Enroll a person from a list of frames.
-        Computes embeddings for each frame and appends to the person's profile.
-        Returns the number of new embeddings stored.
+        Extracts face encodings (prioritizing the largest/primary face if multiple people in frame).
         """
         import face_recognition
 
         new_embeddings = []
         for frame in frames:
-            rgb = bgr_to_rgb(resize_frame(frame))
+            orig_h, orig_w = frame.shape[:2]
+            rgb = bgr_to_rgb(resize_frame(frame, max_width=1280, max_height=720))
             locs = face_recognition.face_locations(rgb, model="hog")
             if not locs:
                 continue
-            encs = face_recognition.face_encodings(rgb, locs)
+
+            # If multiple faces appear in background, select the largest face box (the person enrolling)
+            largest_loc = max(locs, key=lambda box: (box[2] - box[0]) * (box[1] - box[3]))
+            encs = face_recognition.face_encodings(rgb, [largest_loc], num_jitters=2)
             if encs:
                 new_embeddings.append(encs[0])
 
@@ -100,17 +111,19 @@ class FaceRecognizer:
             logger.warning(f"FaceRecognizer: no faces found in enrollment frames for '{name}'.")
             return 0
 
-        if name not in self._known_embeddings:
-            self._known_embeddings[name] = []
-        self._known_embeddings[name].extend(new_embeddings)
+        clean_name = name.strip()
+        if clean_name not in self._known_embeddings:
+            self._known_embeddings[clean_name] = []
+        self._known_embeddings[clean_name].extend(new_embeddings)
         self._save_embeddings()
-        logger.info(f"FaceRecognizer: enrolled {len(new_embeddings)} embeddings for '{name}'.")
+        logger.info(f"FaceRecognizer: enrolled {len(new_embeddings)} samples for '{clean_name}'.")
         return len(new_embeddings)
 
     def delete_person(self, name: str) -> bool:
         """Remove a person from the known embeddings."""
-        if name in self._known_embeddings:
-            del self._known_embeddings[name]
+        clean_name = name.strip()
+        if clean_name in self._known_embeddings:
+            del self._known_embeddings[clean_name]
             self._save_embeddings()
             return True
         return False
@@ -124,29 +137,43 @@ class FaceRecognizer:
 
     def _match_embedding(self, query_embedding: np.ndarray) -> Tuple[str, float]:
         """
-        Find the closest match for a query embedding using cosine distance.
-        Returns (name, confidence) where confidence = 1 - distance.
+        Find the matching person using Euclidean face distance.
+        Strict threshold prevents misidentifying other people or strangers.
         """
-        best_name = UNKNOWN_LABEL
-        best_distance = float("inf")
+        import face_recognition
+
+        if not self._known_embeddings:
+            return UNKNOWN_LABEL, 0.50
+
+        best_person = UNKNOWN_LABEL
+        min_overall_distance = float("inf")
 
         for name, stored_embs in self._known_embeddings.items():
-            for stored_emb in stored_embs:
-                dist = cosine(query_embedding, stored_emb)
-                if dist < best_distance:
-                    best_distance = dist
-                    best_name = name
+            if not stored_embs:
+                continue
+            # Compute Euclidean distances to all samples of this person
+            distances = face_recognition.face_distance(stored_embs, query_embedding)
+            person_min_dist = float(np.min(distances))
 
-        if best_distance > RECOGNITION_THRESHOLD:
-            return UNKNOWN_LABEL, round(1.0 - best_distance, 3)
+            if person_min_dist < min_overall_distance:
+                min_overall_distance = person_min_dist
+                best_person = name
 
-        confidence = round(max(0.0, 1.0 - best_distance), 3)
-        return best_name, confidence
+        # Strict threshold check (Euclidean <= 0.48)
+        if min_overall_distance <= RECOGNITION_THRESHOLD:
+            # Map distance to confidence percentage:
+            # d=0.10 -> ~93%, d=0.30 -> ~80%, d=0.48 -> ~65%
+            conf = max(0.60, min(0.98, 1.0 - (min_overall_distance * 0.75)))
+            return best_person, round(conf, 3)
+
+        # Distance > 0.48 => UNKNOWN PERSON
+        unknown_conf = max(0.40, min(0.85, 1.0 - (min_overall_distance * 0.5)))
+        return UNKNOWN_LABEL, round(unknown_conf, 3)
 
     def recognize(self, frame: np.ndarray) -> List[FaceDetection]:
         """
-        Detect all faces in the frame and attempt recognition on each.
-        Returns FaceDetection list with real names and confidence scores.
+        Detect all faces in the frame and accurately identify each individual.
+        Unknown individuals are labeled 'Unknown Person'.
         """
         if not self._loaded:
             logger.warning("FaceRecognizer: not loaded.")
@@ -181,7 +208,7 @@ class FaceRecognizer:
                             x1=float(left) * scale_x,
                             y1=float(top) * scale_y,
                             x2=float(right) * scale_x,
-                            y2=float(bottom) * scale_y
+                            y2=float(bottom) * scale_y,
                         ),
                         is_known=is_known,
                     )

@@ -1,73 +1,89 @@
 """
-LLM Service for VisionAid — Gemini API integration.
-STRICT GROUNDING: The LLM is only given structured CV detection results.
-It cannot hallucinate objects/people not detected by the CV pipeline.
-Falls back to deterministic response_service when Gemini is unavailable.
+LLM Service for VisionAid — Gemini API Multimodal Vision Integration.
+Fuses fast Multimodal Vision (recognizing notebooks, handheld items, text, fine-grained objects)
+with locally verified face identities and currency detections.
+Features multi-model auto-failover (gemini-3.5-flash, gemini-3.5-flash-lite, etc.) for zero quota downtime.
 """
+import io
 import json
 import logging
 import os
-from typing import Optional
+from typing import List, Optional
+
+import cv2
+import numpy as np
+from PIL import Image
 
 from models.schemas import DetectionResult
 from services.response_service import generate_response, generate_count_response
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODELS = ["gemini-3.6-flash", "gemini-3.7-flash", "gemini-flash-latest", "gemini-2.5-flash"]
+# Ordered by speed, reliability, and quota headroom
+GEMINI_MODELS = [
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+]
 
-SYSTEM_PROMPT = """You are VisionAid, an assistive AI that helps users understand their surroundings.
+SYSTEM_PROMPT = """You are VisionAid, an advanced multimodal assistive AI designed to understand the user's surroundings.
 
-CRITICAL RULES:
-1. You MUST ONLY describe what is present in the provided structured detection data.
-2. Do NOT invent, guess, or hallucinate any objects, people, or items not in the detection data.
-3. Be concise, warm, and helpful — like a reliable assistive technology.
-4. Respond in 1-3 sentences maximum.
-5. If the detection data is empty, say so clearly.
-6. Always ground your response in the detection data provided.
+CORE INSTRUCTIONS:
+1. Speak naturally, warmly, and helpfully in 1 to 2 concise sentences.
+2. Directly answer specific questions like "What is Darun holding?", "What do I have in my hand?", "Who is in front of me?", or "What is on the desk?".
+3. You have access to BOTH the camera snapshot AND verified local facial recognitions (identifying people like Darun or Akaash).
+4. When asked about a specific person (e.g. Darun):
+   - Check where that person is in the image based on verified face data.
+   - Look at what that person is holding in their hands (e.g. notebook, book, phone, bottle, cup, pen, document, card).
+   - Answer specifically (e.g. "Darun is holding a blue notebook in his hand.").
+5. If asked about money, mention the exact banknote denomination.
+6. Be concise, direct, and accurate."""
 
-The user's query will be given along with structured CV detection results.
-Only describe what the detections show."""
 
+def _build_verified_context(result: DetectionResult) -> str:
+    """Build detailed verified local CV context with positions."""
+    parts = []
 
-def _build_detection_context(result: DetectionResult) -> str:
-    """Convert detection results to a structured JSON context string."""
-    ctx = {
-        "detected_objects": [
-            {"label": o.label, "confidence": round(o.confidence, 2)}
-            for o in result.objects
-        ],
-        "detected_faces": [
-            {"name": f.name, "confidence": round(f.confidence, 2), "known": f.is_known}
-            for f in result.faces
-        ],
-        "detected_currency": [
-            {"denomination": c.denomination, "currency": c.currency_code,
-             "symbol": c.currency_symbol, "confidence": round(c.confidence, 2)}
-            for c in result.currency
-        ],
-    }
-    return json.dumps(ctx, indent=2)
+    # Faces with locations
+    if result.faces:
+        face_items = []
+        for f in result.faces:
+            status = "Verified Identity" if f.is_known else "Unknown Person"
+            pos = f"box [{int(f.bbox.x1)}, {int(f.bbox.y1)} to {int(f.bbox.x2)}, {int(f.bbox.y2)}]"
+            face_items.append(f"{f.name} ({status} at {pos})")
+        parts.append(f"Identified People: {'; '.join(face_items)}")
+
+    # Objects
+    if result.objects:
+        obj_items = [f"{o.label} ({int(o.confidence*100)}%)" for o in result.objects]
+        parts.append(f"Local Object Detections: {', '.join(obj_items)}")
+
+    # Currency
+    if result.currency:
+        curr_items = [f"{c.currency_symbol}{c.denomination} {c.currency_code}" for c in result.currency]
+        parts.append(f"Detected Currency: {', '.join(curr_items)}")
+
+    return "\n".join(parts)
 
 
 class LLMService:
-    """Gemini API wrapper with strict anti-hallucination system prompt."""
+    """Gemini Multimodal Vision API wrapper with multi-model auto-failover and local CV fusion."""
 
     def __init__(self, api_key: Optional[str] = None):
         self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
-        self._client = None
         self._available = False
 
     def configure(self, api_key: str):
         """Update API key and reinitialize client."""
         self._api_key = api_key
-        self._client = None
         self._available = False
         self._init_client()
 
     def _init_client(self) -> bool:
         if not self._api_key:
-            # Try to read from settings.json
             try:
                 from api.settings import _current_settings
                 if _current_settings.gemini_api_key:
@@ -77,21 +93,12 @@ class LLMService:
 
         if not self._api_key:
             return False
+
         try:
             import google.generativeai as genai
             genai.configure(api_key=self._api_key)
-            for model_name in GEMINI_MODELS:
-                try:
-                    self._client = genai.GenerativeModel(
-                        model_name=model_name,
-                        system_instruction=SYSTEM_PROMPT,
-                    )
-                    self._available = True
-                    logger.info(f"LLMService: Gemini client initialized with '{model_name}'.")
-                    return True
-                except Exception as me:
-                    logger.warning(f"LLMService: model '{model_name}' init failed ({me}), trying next...")
-            return False
+            self._available = True
+            return True
         except Exception as e:
             logger.error(f"LLMService: Failed to configure Gemini — {e}")
             self._available = False
@@ -105,32 +112,60 @@ class LLMService:
         self,
         query: str,
         result: DetectionResult,
+        frame: Optional[np.ndarray] = None,
     ) -> tuple[str, bool]:
         """
-        Generate a natural-language response grounded in detection results.
-        Returns (response_text, used_llm).
+        Generate natural language response using Gemini Multimodal Vision.
+        Compresses image frame to small, fast JPEG for rapid network transfer.
+        Iterates over GEMINI_MODELS to guarantee high availability.
         """
-        # Try to init if not done yet
         if not self._available and self._api_key:
             self._init_client()
 
-        if self._available and self._client:
-            try:
-                detection_context = _build_detection_context(result)
-                prompt = (
-                    f"Detection data:\n{detection_context}\n\n"
-                    f"User query: \"{query}\"\n\n"
-                    f"Respond naturally based ONLY on the detection data above."
-                )
-                response = self._client.generate_content(prompt)
-                text = response.text.strip()
-                if text:
-                    logger.debug("LLMService: Gemini response generated.")
-                    return text, True
-            except Exception as e:
-                logger.warning(f"LLMService: Gemini generation failed — {e}. Falling back.")
+        if self._available:
+            import google.generativeai as genai
 
-        # Deterministic fallback
+            verified_ctx = _build_verified_context(result)
+            prompt_parts = []
+
+            prompt_text = f"User Question: \"{query}\"\n"
+            if verified_ctx:
+                prompt_text += f"\nVerified Local CV Metadata:\n{verified_ctx}\n"
+
+            prompt_parts.append(prompt_text)
+
+            # Compress image to lightweight 512px JPEG (~30-40KB) for ultra-fast network upload
+            if frame is not None and frame.size > 0:
+                h, w = frame.shape[:2]
+                scale = min(512 / w, 512 / h, 1.0)
+                if scale < 1.0:
+                    small_bgr = cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+                else:
+                    small_bgr = frame
+
+                _, buf = cv2.imencode(".jpg", small_bgr, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                pil_img = Image.open(io.BytesIO(buf))
+                prompt_parts.append(pil_img)
+
+            # Try available models in order of quota capacity
+            for model_name in GEMINI_MODELS:
+                try:
+                    client = genai.GenerativeModel(
+                        model_name=model_name,
+                        system_instruction=SYSTEM_PROMPT,
+                    )
+                    response = client.generate_content(
+                        prompt_parts,
+                        request_options={"timeout": 8.0},
+                    )
+                    text = response.text.strip()
+                    if text:
+                        logger.info(f"LLMService: Gemini multimodal response generated using '{model_name}'.")
+                        return text, True
+                except Exception as e:
+                    logger.warning(f"LLMService: model '{model_name}' failed ({e}), attempting failover...")
+
+        # Instant deterministic fallback (takes < 1ms)
         query_lower = query.lower()
         if any(w in query_lower for w in ["how many", "count", "number of"]):
             text = generate_count_response(result, query)

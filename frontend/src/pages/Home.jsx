@@ -38,18 +38,11 @@ const UserPlusIcon = () => (
   </svg>
 );
 
-const TrashIcon = () => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="14" height="14">
-    <polyline points="3 6 5 6 21 6" />
-    <path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a1 1 0 011-1h4a1 1 0 011 1v2" />
-  </svg>
-);
-
 const SUGGESTIONS = [
-  'What do you see?',
+  'What is Darun holding in his hand?',
+  'What do you see in front of me?',
+  'Who is here?',
   'What currency is this?',
-  'Who is in front of me?',
-  'How many people are there?',
   'What objects are around me?',
 ];
 
@@ -72,6 +65,7 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
   const [knownPeople, setKnownPeople] = useState([]);
 
   const inputRef = useRef(null);
+  const boxTimerRef = useRef(null);
 
   const fetchKnownPeople = useCallback(async () => {
     try {
@@ -111,6 +105,13 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     }
   }, [isListening, onVoiceListeningChange]);
 
+  // Clear bounding boxes timer on unmount
+  useEffect(() => {
+    return () => {
+      if (boxTimerRef.current) clearTimeout(boxTimerRef.current);
+    };
+  }, []);
+
   // Execute Question with Instant Frame Capture
   const handleExecuteQuery = useCallback(async (textToQuery) => {
     const q = (textToQuery || queryText).trim();
@@ -119,6 +120,10 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     if (!isActive) {
       await startCamera();
     }
+
+    // 1. Immediately clear any previous bounding boxes before the new prompt
+    if (boxTimerRef.current) clearTimeout(boxTimerRef.current);
+    setResult(null);
 
     setStatus('processing');
     setIsProcessing(true);
@@ -129,10 +134,9 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     setTimeout(() => setIsShutterActive(false), 250);
 
     try {
-      // 1. Instant frame capture from active camera
+      // 2. Instant frame capture from active camera
       let frame = captureFrame(0.85);
       if (!frame) {
-        // Retry once in case camera was initialising
         await new Promise((r) => setTimeout(r, 200));
         frame = captureFrame(0.85);
       }
@@ -144,17 +148,22 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
         return;
       }
 
-      // 2. Send instant frame + question to backend
-      const res = await sendQuery(frame, q, 'auto', 0.35);
+      // 3. Send instant frame + question to backend
+      const res = await sendQuery(frame, q, 'all', 0.22);
       const data = res.data;
 
-      // 3. Update detection results and natural language answer
+      // 4. Update detection results and natural language answer
       setResult(data.detections);
       setResponseText(data.response_text);
       setUsedLLM(Boolean(data.used_llm));
       setStatus('speaking');
 
-      // 4. Speak response aloud automatically
+      // Auto-clear bounding boxes after 8 seconds so they don't linger permanently
+      boxTimerRef.current = setTimeout(() => {
+        setResult(null);
+      }, 8000);
+
+      // 5. Speak response aloud automatically
       speak(data.response_text);
       setQueryText('');
     } catch (err) {
@@ -202,13 +211,13 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     }
 
     setEnrolling(true);
-    setEnrollStatus('Capturing face samples from camera...');
+    setEnrollStatus('Capturing 5 high-precision face frames...');
 
     const images = [];
     for (let i = 0; i < 5; i++) {
       const frame = captureFrame(0.85);
       if (frame) images.push(frame);
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 200));
     }
 
     try {
@@ -227,11 +236,34 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     }
   };
 
+  // Delete Individual Person
   const handleDeletePerson = async (name) => {
+    if (!window.confirm(`Are you sure you want to delete ${name}'s face profile?`)) {
+      return;
+    }
     try {
       await deleteKnownFace(name);
+      setEnrollStatus(`✓ Deleted face profile for ${name}`);
       await fetchKnownPeople();
-    } catch {}
+    } catch (err) {
+      setEnrollStatus(`✗ Failed to delete ${name}`);
+    }
+  };
+
+  // Delete All Enrolled Faces
+  const handleResetAllFaces = async () => {
+    if (!window.confirm('Delete ALL enrolled face profiles and start fresh?')) {
+      return;
+    }
+    try {
+      for (const p of knownPeople) {
+        await deleteKnownFace(p.name);
+      }
+      setEnrollStatus('✓ All face profiles have been deleted.');
+      await fetchKnownPeople();
+    } catch (err) {
+      setEnrollStatus('✗ Failed to reset face profiles.');
+    }
   };
 
   return (
@@ -256,16 +288,27 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
       <div className="page-container">
         {/* Face Enrollment Panel (integrated on Home page) */}
         {showEnrollModal && (
-          <div className="settings-section" style={{ animation: 'slide-up 0.2s ease-out' }}>
+          <div className="settings-section" style={{ animation: 'slide-up 0.2s ease-out', border: '1.5px solid var(--accent)' }}>
             <div className="settings-section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>Face Enrollment & Recognition</span>
-              <span style={{ color: 'var(--accent)', fontSize: '0.75rem' }}>{knownPeople.length} enrolled</span>
+              <span>Face Enrollment & Identity Management</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-3)' }}>
+                <span style={{ color: 'var(--accent)', fontSize: '0.8rem', fontWeight: 600 }}>{knownPeople.length} Enrolled</span>
+                {knownPeople.length > 0 && (
+                  <button
+                    className="btn btn-outline btn-sm"
+                    onClick={handleResetAllFaces}
+                    style={{ color: 'var(--danger)', borderColor: 'var(--danger)', padding: '2px 8px', fontSize: '0.75rem' }}
+                  >
+                    Delete All
+                  </button>
+                )}
+              </div>
             </div>
             <div style={{ padding: 'var(--sp-4) var(--sp-6)', display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' }}>
               <div style={{ display: 'flex', gap: 'var(--sp-3)', alignItems: 'center' }}>
                 <input
                   className="input"
-                  placeholder="Enter person's name (e.g. John)..."
+                  placeholder="Enter person's name (e.g. Darun, Akaash)..."
                   value={enrollName}
                   onChange={(e) => setEnrollName(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && handleEnrollFace()}
@@ -282,7 +325,7 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
                   {enrolling ? (
                     <>
                       <div className="spinner" style={{ width: 14, height: 14 }} />
-                      <span>Capturing...</span>
+                      <span>Capturing Face Frames...</span>
                     </>
                   ) : (
                     <>
@@ -294,28 +337,58 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
               </div>
 
               {enrollStatus && (
-                <p style={{ fontSize: '0.85rem', color: enrollStatus.startsWith('✓') ? 'var(--success)' : 'var(--danger)', margin: 0 }}>
+                <p style={{ fontSize: '0.85rem', color: enrollStatus.startsWith('✓') ? 'var(--success)' : 'var(--danger)', margin: 0, fontWeight: 500 }}>
                   {enrollStatus}
                 </p>
               )}
 
-              {/* Enrolled People List */}
+              {/* Enrolled People List with Explicit Red Delete Buttons */}
               {knownPeople.length > 0 && (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 'var(--sp-2)', marginTop: 'var(--sp-2)' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 'var(--sp-3)', marginTop: 'var(--sp-2)' }}>
                   {knownPeople.map((p) => (
-                    <div className="enrolled-person" key={p.name} style={{ padding: '8px 12px' }}>
-                      <div className="enrolled-avatar">{p.name[0].toUpperCase()}</div>
-                      <div className="enrolled-info">
-                        <div className="enrolled-name">{p.name}</div>
-                        <div className="enrolled-meta">{p.embedding_count} samples</div>
+                    <div
+                      className="enrolled-person"
+                      key={p.name}
+                      style={{
+                        padding: '10px 14px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        background: 'var(--bg-elevated)',
+                        borderRadius: 'var(--r-md)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-3)' }}>
+                        <div className="enrolled-avatar" style={{ width: 34, height: 34, fontSize: '0.9rem' }}>
+                          {p.name[0].toUpperCase()}
+                        </div>
+                        <div className="enrolled-info">
+                          <div className="enrolled-name" style={{ fontWeight: 600 }}>{p.name}</div>
+                          <div className="enrolled-meta" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                            {p.embedding_count} samples
+                          </div>
+                        </div>
                       </div>
+
+                      {/* Prominent Red Delete Button */}
                       <button
-                        className="btn btn-ghost btn-sm btn-icon"
+                        type="button"
+                        className="btn btn-sm"
                         onClick={() => handleDeletePerson(p.name)}
+                        style={{
+                          background: 'rgba(239, 68, 68, 0.15)',
+                          color: '#ef4444',
+                          border: '1px solid rgba(239, 68, 68, 0.3)',
+                          padding: '4px 10px',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
                         title={`Delete ${p.name}`}
-                        aria-label={`Delete ${p.name}`}
+                        id={`delete-person-${p.name.toLowerCase()}`}
                       >
-                        <TrashIcon />
+                        🗑 Delete
                       </button>
                     </div>
                   ))}
@@ -342,6 +415,27 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
 
             {/* Bounding boxes overlaid on the live video */}
             <DetectionOverlay result={result} videoRef={videoRef} />
+
+            {result && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setResult(null)}
+                style={{
+                  position: 'absolute',
+                  top: 12,
+                  right: 12,
+                  zIndex: 20,
+                  background: 'rgba(10, 11, 14, 0.75)',
+                  backdropFilter: 'blur(4px)',
+                  color: 'var(--text-muted)',
+                  fontSize: '0.75rem',
+                  padding: '3px 8px',
+                }}
+              >
+                Clear Boxes ✕
+              </button>
+            )}
 
             {!isActive && !error && (
               <div className="camera-overlay-msg">
@@ -373,7 +467,7 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
             <input
               ref={inputRef}
               className="query-input-field"
-              placeholder="Ask a question (e.g., 'What do you see?', 'What currency is this?', 'Who is here?')..."
+              placeholder="Ask a question (e.g., 'What is Darun holding in his hand?', 'What do you see?', 'Who is here?')..."
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
               onKeyDown={handleKeyDown}
@@ -445,7 +539,7 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
             </div>
             <div className="response-text">{responseText}</div>
             <div className="response-source">
-              {usedLLM ? '✨ Powered by Gemini AI' : '⚡ Local Computer Vision Engine'}
+              {usedLLM ? '✨ Powered by Gemini Multimodal AI' : '⚡ Local Computer Vision Engine'}
             </div>
           </div>
         )}
