@@ -104,4 +104,6 @@ class AppSettings(BaseModel):
     theme: str = "visionaid-dark"
     camera_id: int = 0
     language: str = "en-US"
+    output_language: str = "en"  # "en" (English), "auto" (Match Input), "ta" (Tamil), "hi" (Hindi)
     gemini_api_key: str = ""
+

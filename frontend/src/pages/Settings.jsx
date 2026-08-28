@@ -10,6 +10,7 @@ export default function Settings() {
     theme: 'visionaid-dark',
     camera_id: 0,
     language: 'en-US',
+    output_language: 'en',
     gemini_api_key: '',
   });
   const [health, setHealth] = useState(null);
@@ -60,13 +61,53 @@ export default function Settings() {
       <div className="page-container" style={{ overflowY: 'auto' }}>
         <div className="settings-grid">
 
+          {/* Output Response Language Preference */}
+          <div className="settings-section">
+            <div className="settings-section-header">Language & Intelligence</div>
+            <div className="settings-row">
+              <div className="settings-row-info">
+                <label htmlFor="output-language-select">AI Output Response Language</label>
+                <p>Language used by AI to generate answers and voice narration</p>
+              </div>
+              <select
+                id="output-language-select"
+                className="select"
+                value={settings.output_language || 'en'}
+                onChange={e => update('output_language', e.target.value)}
+                style={{ minWidth: 190 }}
+              >
+                <option value="en">English (Default)</option>
+                <option value="auto">Auto (Match Question Language)</option>
+                <option value="ta">Tamil (தமிழ்)</option>
+                <option value="hi">Hindi (हिन्दी)</option>
+              </select>
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-info">
+                <label htmlFor="voice-recognition-lang">Microphone Voice Input Language</label>
+                <p>Speech recognition listener dialect</p>
+              </div>
+              <select
+                id="voice-recognition-lang"
+                className="select"
+                value={settings.language || 'en-US'}
+                onChange={e => update('language', e.target.value)}
+                style={{ minWidth: 190 }}
+              >
+                <option value="en-US">English (Universal)</option>
+                <option value="ta-IN">Tamil (India)</option>
+                <option value="hi-IN">Hindi (India)</option>
+              </select>
+            </div>
+          </div>
+
           {/* Voice & Audio */}
           <div className="settings-section">
-            <div className="settings-section-header">Voice & Audio</div>
+            <div className="settings-section-header">Voice & Audio Playback</div>
             <div className="settings-row">
               <div className="settings-row-info">
                 <label htmlFor="voice-output-toggle">Voice Output</label>
-                <p>Speak detection results aloud</p>
+                <p>Speak detection results aloud automatically</p>
               </div>
               <Toggle id="voice-output-toggle" value={settings.voice_output} onChange={v => update('voice_output', v)} />
             </div>
@@ -85,26 +126,11 @@ export default function Settings() {
                 <span className="slider-value">{settings.speech_speed.toFixed(1)}×</span>
               </div>
             </div>
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <label htmlFor="language-select">Language</label>
-                <p>Voice recognition language</p>
-              </div>
-              <select id="language-select" className="select" value={settings.language} onChange={e => update('language', e.target.value)}>
-                <option value="en-US">English (US)</option>
-                <option value="en-GB">English (UK)</option>
-                <option value="hi-IN">Hindi</option>
-                <option value="es-ES">Spanish</option>
-                <option value="fr-FR">French</option>
-                <option value="de-DE">German</option>
-                <option value="zh-CN">Chinese</option>
-              </select>
-            </div>
           </div>
 
           {/* Detection */}
           <div className="settings-section">
-            <div className="settings-section-header">Detection</div>
+            <div className="settings-section-header">Detection & Computer Vision</div>
             <div className="settings-row">
               <div className="settings-row-info">
                 <label htmlFor="auto-scan-toggle">Auto-Scan</label>
@@ -131,11 +157,11 @@ export default function Settings() {
 
           {/* Gemini API */}
           <div className="settings-section">
-            <div className="settings-section-header">Gemini API (Natural Language)</div>
+            <div className="settings-section-header">Gemini Multimodal API</div>
             <div className="settings-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 'var(--sp-3)' }}>
               <div className="settings-row-info">
                 <label htmlFor="gemini-key-input">Gemini API Key</label>
-                <p>Required for natural-language responses. Get a free key at <a href="https://makersuite.google.com" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Google AI Studio</a>.</p>
+                <p>Powers zero-shot multimodal vision and conversational Q&A.</p>
               </div>
               <div style={{ display: 'flex', gap: 'var(--sp-2)', width: '100%' }}>
                 <input
@@ -153,21 +179,7 @@ export default function Settings() {
             </div>
           </div>
 
-          {/* Theme */}
-          <div className="settings-section">
-            <div className="settings-section-header">Appearance</div>
-            <div className="settings-row">
-              <div className="settings-row-info">
-                <label>Theme</label>
-                <p>Interface color scheme</p>
-              </div>
-              <select className="select" value={settings.theme} onChange={e => update('theme', e.target.value)}>
-                <option value="visionaid-dark">VisionAid Dark</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Model Status */}
+          {/* Backend Model Status */}
           {health && (
             <div className="settings-section">
               <div className="settings-section-header">Backend Model Status</div>
@@ -175,7 +187,7 @@ export default function Settings() {
                 <ModelStatus loaded={health.models_loaded?.object_detector} label="Object Detector (YOLOv8)" />
                 <ModelStatus loaded={health.models_loaded?.face_recognizer} label="Face Recognizer (dlib)" />
                 <ModelStatus loaded={health.models_loaded?.currency_detector} label="Currency Detector" />
-                <ModelStatus loaded={health.models_loaded?.llm} label="LLM (Gemini)" />
+                <ModelStatus loaded={health.models_loaded?.llm} label="LLM (Gemini Multimodal)" />
               </div>
             </div>
           )}

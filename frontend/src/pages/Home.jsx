@@ -4,7 +4,7 @@ import { useVoice } from '../hooks/useVoice';
 import DetectionOverlay from '../components/DetectionOverlay';
 import ResultPanel from '../components/ResultPanel';
 import StatusIndicator from '../components/StatusIndicator';
-import { sendQuery, enrollFace, getKnownFaces, deleteKnownFace } from '../services/api';
+import { sendQuery, enrollFace, getKnownFaces, deleteKnownFace, getSettings } from '../services/api';
 
 const SendIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="18" height="18">
@@ -41,9 +41,9 @@ const UserPlusIcon = () => (
 const SUGGESTIONS = [
   'What is Darun holding in his hand?',
   'What do you see in front of me?',
-  'Who is here?',
-  'What currency is this?',
-  'What objects are around me?',
+  'Who is in the room?',
+  'What currency note is this?',
+  'What objects are on the desk?',
 ];
 
 export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange }) {
@@ -64,6 +64,9 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
   const [enrolling, setEnrolling] = useState(false);
   const [knownPeople, setKnownPeople] = useState([]);
 
+  // App Settings cache
+  const [appSettings, setAppSettings] = useState({ language: 'en-US', voice_output: true, speech_speed: 1.0 });
+
   const inputRef = useRef(null);
   const boxTimerRef = useRef(null);
 
@@ -74,15 +77,27 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     } catch {}
   }, []);
 
+  const loadAppSettings = useCallback(async () => {
+    try {
+      const res = await getSettings();
+      if (res.data) setAppSettings(res.data);
+    } catch {}
+  }, []);
+
   useEffect(() => {
     fetchKnownPeople();
-  }, [fetchKnownPeople]);
+    loadAppSettings();
+  }, [fetchKnownPeople, loadAppSettings]);
+
+  const handleSpeechTranscript = useCallback((text) => {
+    setQueryText(text);
+    handleExecuteQuery(text);
+  }, []);
 
   const { speak, isSpeaking, startListening, stopListening, isListening, isSupported } = useVoice({
-    onTranscript: (text) => {
-      setQueryText(text);
-      handleExecuteQuery(text);
-    },
+    language: appSettings.language || 'en-US',
+    speechRate: appSettings.speech_speed || 1.0,
+    onTranscript: handleSpeechTranscript,
   });
 
   // Auto-start camera when Home mounts
@@ -105,7 +120,6 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     }
   }, [isListening, onVoiceListeningChange]);
 
-  // Clear bounding boxes timer on unmount
   useEffect(() => {
     return () => {
       if (boxTimerRef.current) clearTimeout(boxTimerRef.current);
@@ -121,7 +135,7 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
       await startCamera();
     }
 
-    // 1. Immediately clear any previous bounding boxes before the new prompt
+    // Immediately clear previous bounding boxes before new evaluation
     if (boxTimerRef.current) clearTimeout(boxTimerRef.current);
     setResult(null);
 
@@ -134,7 +148,7 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     setTimeout(() => setIsShutterActive(false), 250);
 
     try {
-      // 2. Instant frame capture from active camera
+      // 1. Instant frame capture from active camera
       let frame = captureFrame(0.85);
       if (!frame) {
         await new Promise((r) => setTimeout(r, 200));
@@ -148,23 +162,25 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
         return;
       }
 
-      // 3. Send instant frame + question to backend
+      // 2. Send instant frame + question to backend
       const res = await sendQuery(frame, q, 'all', 0.22);
       const data = res.data;
 
-      // 4. Update detection results and natural language answer
+      // 3. Update detection results and natural language answer
       setResult(data.detections);
       setResponseText(data.response_text);
       setUsedLLM(Boolean(data.used_llm));
       setStatus('speaking');
 
-      // Auto-clear bounding boxes after 8 seconds so they don't linger permanently
+      // Auto-clear bounding boxes after 8 seconds
       boxTimerRef.current = setTimeout(() => {
         setResult(null);
       }, 8000);
 
-      // 5. Speak response aloud automatically
-      speak(data.response_text);
+      // 4. Speak response aloud automatically if voice output is enabled
+      if (appSettings.voice_output !== false) {
+        speak(data.response_text);
+      }
       setQueryText('');
     } catch (err) {
       console.error('Query execution failed:', err);
@@ -177,7 +193,7 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
     } finally {
       setIsProcessing(false);
     }
-  }, [queryText, isActive, captureFrame, startCamera, speak]);
+  }, [queryText, isActive, captureFrame, startCamera, speak, appSettings.voice_output]);
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter') {
@@ -461,13 +477,13 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
           </div>
         </div>
 
-        {/* Text-Based Question Input Bar */}
+        {/* Clean, Universal Question Input Bar */}
         <div className="query-input-container">
           <div className="query-input-bar">
             <input
               ref={inputRef}
               className="query-input-field"
-              placeholder="Ask a question (e.g., 'What is Darun holding in his hand?', 'What do you see?', 'Who is here?')..."
+              placeholder="Ask any question in any language (e.g. 'What do you see?', 'என் கையில் என்ன இருக்கிறது?')..."
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
               onKeyDown={handleKeyDown}
@@ -476,7 +492,7 @@ export default function Home({ isVoiceListeningGlobal, onVoiceListeningChange })
               autoFocus
             />
 
-            {/* Optional Voice Mic button */}
+            {/* Voice Mic button */}
             {isSupported && (
               <button
                 type="button"
